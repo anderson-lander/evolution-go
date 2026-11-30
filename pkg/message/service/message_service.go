@@ -255,12 +255,39 @@ func (m *messageService) ChatPresence(data *ChatPresenceStruct, instance *instan
 	// presence handling (events.AppStateSyncComplete) may have set us to
 	// Unavailable, in which case the server silently drops the typing
 	// indicator. Mark ourselves available first to guarantee delivery.
-	if presErr := client.SendPresence(context.Background(), types.PresenceAvailable); presErr != nil {
+	//
+	// Lander patch (30/11/2026): through the presence guard (presenca.go), so the
+	// account goes back to Unavailable when the last chat presence of this
+	// instance ends — unless alwaysOnline. Before, it stayed "available" until the
+	// next reconnect, and WhatsApp stops push notifications on the owner's phone
+	// while a linked device is online.
+	enviarPresenca := func(p types.Presence) error { return client.SendPresence(context.Background(), p) }
+	if presErr := presencas.entrar(instance.Id, enviarPresenca); presErr != nil {
 		m.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] SendPresence(available) before chatstate failed (non-fatal): %v", instance.Id, presErr)
 	}
 
 	state := types.ChatPresence(data.State)
 	mediaType := types.ChatPresenceMedia(media)
+
+	// With a delay, the typing indicator is held below and released right after
+	// "paused"; without one, give the indicator a few seconds to show first.
+	segura := data.Delay > 0 && state == types.ChatPresenceComposing
+	sempreOnline := instance.AlwaysOnline
+	defer func() {
+		devolver := func() {
+			mandou, presErr := presencas.sair(instance.Id, sempreOnline, enviarPresenca)
+			if presErr != nil {
+				m.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] SendPresence(unavailable) after chatstate failed (non-fatal): %v", instance.Id, presErr)
+			} else if mandou {
+				m.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Marked self as unavailable after chat presence (alwaysOnline=false)", instance.Id)
+			}
+		}
+		if segura {
+			devolver()
+		} else {
+			time.AfterFunc(devolverPresencaSemDelay, devolver)
+		}
+	}()
 
 	err = client.SendChatPresence(context.Background(), recipient, state, mediaType)
 	if err != nil {
