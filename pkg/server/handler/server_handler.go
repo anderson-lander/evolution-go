@@ -7,6 +7,11 @@ import (
 
 type ServerHandler interface {
 	ServerOk(ctx *gin.Context)
+	// Lander patch (tarefa 03, etapa 3): números do processo para o monitoramento.
+	Health(ctx *gin.Context)
+	// Lander patch (tarefa 03, etapa 4): a fila de saída.
+	Outbox(ctx *gin.Context)
+	OutboxRequeue(ctx *gin.Context)
 }
 
 type serverHandler struct {

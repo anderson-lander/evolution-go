@@ -60,6 +60,10 @@ type WhatsmeowService interface {
 	DiscardClient(instanceId string, reason string)
 	ClearInstanceCache(instanceId string, token string) error
 	CallWebhook(instance *instance_model.Instance, queueName string, jsonData []byte)
+	// Lander patch (tarefa 03, etapa 4): o mesmo, devolvendo o erro do webhook (fila de saída).
+	CallWebhookSync(instance *instance_model.Instance, queueName string, jsonData []byte) error
+	// Lander patch (tarefa 03, etapa 4): baixa a mídia de novo para a fila de saída.
+	RefetchMedia(ctx context.Context, instanceID string, payload []byte) ([]byte, error)
 	SendToGlobalQueues(event string, jsonData []byte, userId string)
 	ForceUpdateJid(instanceId string, number string) error
 	UpdateInstanceSettings(instanceId string) error
@@ -225,6 +229,7 @@ func (w whatsmeowService) ReconnectClient(instanceId string) error {
 
 	// Remover das estruturas
 	delete(w.clientPointer, instanceId)
+	forgetMediaClient(instanceId)
 	delete(w.myClientPointer, instanceId)
 	delete(w.killChannel, instanceId)
 
@@ -424,7 +429,8 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	}
 
 	store.DeviceProps.Os = &cd.Instance.OsName
-	store.DeviceProps.RequireFullSync = proto.Bool(true)
+	// Lander patch: WHATSAPP_REQUIRE_FULL_SYNC (padrão true, como sempre foi).
+	store.DeviceProps.RequireFullSync = proto.Bool(w.config == nil || w.config.RequireFullSync)
 
 	if w.config.WhatsappVersionMajor != 0 && w.config.WhatsappVersionMinor != 0 && w.config.WhatsappVersionPatch != 0 {
 		w.loggerWrapper.GetLogger(cd.Instance.Id).LogInfo("[%s] Setting whatsapp version to %d.%d.%d", cd.Instance.Id, w.config.WhatsappVersionMajor, w.config.WhatsappVersionMinor, w.config.WhatsappVersionPatch)
@@ -467,8 +473,16 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 	}
 	clientLog := waLog.Stdout("Client", minLevel, true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
+	// Lander patch (tarefa 03, etapa 4): WHATSAPP_SYNCHRONOUS_ACK. A confirmação ao WhatsApp só
+	// sai depois do tratador (que grava na fila de saída). O buffer de eventos decifrados é o que
+	// permite processar de novo a mensagem que o WhatsApp reentregar (a sessão Signal já andou).
+	if w.config != nil && w.config.WhatsappSynchronousAck {
+		client.SynchronousAck = true
+		client.EnableDecryptedEventBuffer = true
+	}
 
 	w.clientPointer[cd.Instance.Id] = client
+	rememberMediaClient(cd.Instance.Id, client) // Lander: o despachante da fila baixa mídia por aqui
 	// Lander patch: the pool of this client is closed when the client is
 	// discarded (it used to stay open forever, one per start).
 	if previous := lifecycle.Default.SetCloser(cd.Instance.Id, client, container.Close); previous != nil {
@@ -559,7 +573,8 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 		passkeyCeremony:    w.passkeyCeremony,
 	}
 
-	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
+	// Lander patch (tarefa 03, etapa 4): o tratador diz se deu certo (false = não gravou na fila).
+	mycli.eventHandlerID = mycli.WAClient.AddEventHandlerWithSuccessStatus(mycli.myEventHandlerStatus)
 
 	// Armazena o MyClient no map para permitir atualizações posteriores
 	w.myClientPointer[cd.Instance.Id] = mycli
@@ -603,6 +618,7 @@ func (w whatsmeowService) StartClient(cd *ClientData) {
 			if w.clientPointer[cd.Instance.Id] == client {
 				delete(w.clientPointer, cd.Instance.Id)
 			}
+			forgetMediaClientIf(cd.Instance.Id, client)
 			if m, ok := w.myClientPointer[cd.Instance.Id]; ok && m == mycli {
 				delete(w.myClientPointer, cd.Instance.Id)
 			}
@@ -890,7 +906,13 @@ func (mycli *MyClient) teardownQR(reason string, forceLogout bool) {
 	}
 }
 
-func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
+// myEventHandler mantém a assinatura antiga (sem resultado).
+func (mycli *MyClient) myEventHandler(rawEvt interface{}) { mycli.myEventHandlerStatus(rawEvt) }
+
+// myEventHandlerStatus é o tratador de eventos. Lander patch (tarefa 03, etapa 4): devolve
+// false só quando o evento não pôde ser gravado na fila de saída (outbox); com
+// WHATSAPP_SYNCHRONOUS_ACK o whatsmeow então não confirma, e o WhatsApp entrega de novo.
+func (mycli *MyClient) myEventHandlerStatus(rawEvt interface{}) bool {
 	userID := mycli.userID
 	postMap := make(map[string]interface{})
 	postMap["data"] = rawEvt
@@ -903,7 +925,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		// Lander patch: a QR means WhatsApp accepted the client version.
 		lifecycle.Default.Set(mycli.userID, lifecycle.PhaseQR, "")
 		mycli.handleQRCodes(evt.Codes)
-		return
+		return true
 	case *events.AppStateSyncComplete:
 		if len(mycli.WAClient.Store.PushName) > 0 && evt.Name == appstate.WAPatchCriticalBlock {
 			err := mycli.WAClient.SendPresence(context.Background(), types.PresenceUnavailable)
@@ -926,14 +948,14 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				jsonBytes, err := json.Marshal(postMap["data"])
 				if err != nil {
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to marshal postMap['data']: %v", mycli.userID, err)
-					return
+					return true
 				}
 
 				var dataMap map[string]interface{}
 				err = json.Unmarshal(jsonBytes, &dataMap)
 				if err != nil {
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to unmarshal postMap['data'] to map[string]interface{}: %v", mycli.userID, err)
-					return
+					return true
 				}
 
 				postMap["data"] = dataMap
@@ -1041,14 +1063,14 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			jsonBytes, err := json.Marshal(postMap["data"])
 			if err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to marshal postMap['data']: %v", mycli.userID, err)
-				return
+				return true
 			}
 
 			var dataMap map[string]interface{}
 			err = json.Unmarshal(jsonBytes, &dataMap)
 			if err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to unmarshal postMap['data'] to map[string]interface{}: %v", mycli.userID, err)
-				return
+				return true
 			}
 
 			postMap["data"] = dataMap
@@ -1083,7 +1105,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to marshal passkey publicKey: %v", mycli.userID, err)
 			mycli.passkeyCeremony.SetError(mycli.userID, "failed to encode passkey challenge")
-			return
+			return true
 		}
 
 		token := mycli.passkeyCeremony.Start(mycli.userID, pkJSON)
@@ -1144,7 +1166,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 	case *events.StreamReplaced:
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Received StreamReplaced event", mycli.userID)
-		return
+		return true
 	case *events.TemporaryBan:
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] User received temporary ban for %s", mycli.userID, evt.Code.String())
 		doWebhook = true
@@ -1155,14 +1177,14 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			jsonBytes, err := json.Marshal(postMap["data"])
 			if err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to marshal postMap['data']: %v", mycli.userID, err)
-				return
+				return true
 			}
 
 			var dataMap map[string]interface{}
 			err = json.Unmarshal(jsonBytes, &dataMap)
 			if err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to unmarshal postMap['data'] to map[string]interface{}: %v", mycli.userID, err)
-				return
+				return true
 			}
 
 			postMap["data"] = dataMap
@@ -1208,22 +1230,22 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		// se ignoreStatus for true e o chat for broadcast ou o id for broadcast retorna
 		if mycli.Instance.IgnoreStatus && (strings.Contains(evt.Info.Chat.String(), "@broadcast") || strings.Contains(evt.Info.ID, "@broadcast")) {
-			return
+			return true
 		}
 
 		// se ignoreGroup for true e o chat for grupo retorna
 		if mycli.Instance.IgnoreGroups && strings.Contains(evt.Info.Chat.String(), "@g.us") {
-			return
+			return true
 		}
 
 		// Verifica advanced settings para ignorar grupos
 		if (mycli.config.EventIgnoreGroup || mycli.Instance.IgnoreGroups) && strings.Contains(evt.Info.Chat.String(), "@g.us") {
-			return
+			return true
 		}
 
 		// Verifica advanced settings para ignorar status/broadcast
 		if (mycli.config.EventIgnoreStatus || mycli.Instance.IgnoreStatus) && (strings.Contains(evt.Info.Chat.String(), "@broadcast") || strings.Contains(evt.Info.ID, "@broadcast")) {
-			return
+			return true
 		}
 
 		// Trata o caso especial onde Sender é @lid e SenderAlt é @s.whatsapp.net
@@ -1283,21 +1305,21 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		parsedMessageType := utils.GetMessageType(evt.Message)
 		if parsedMessageType == "ignore" || strings.HasPrefix(parsedMessageType, "unknown_protocol_") {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Message ignored because it's a unknown protocol message", mycli.userID)
-			return
+			return true
 		}
 
 		if postMap["data"] != nil {
 			jsonBytes, err := json.Marshal(postMap["data"])
 			if err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to marshal postMap['data']: %v", mycli.userID, err)
-				return
+				return true
 			}
 
 			var dataMap map[string]interface{}
 			err = json.Unmarshal(jsonBytes, &dataMap)
 			if err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to unmarshal postMap['data'] to map[string]interface{}: %v", mycli.userID, err)
-				return
+				return true
 			}
 
 			postMap["data"] = dataMap
@@ -1820,11 +1842,11 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		// se ignoreGroup for true e o chat for grupo retorna
 		if mycli.Instance.IgnoreGroups && strings.Contains(evt.Chat.String(), "@g.us") {
-			return
+			return true
 		}
 
 		if mycli.config.EventIgnoreGroup && strings.Contains(evt.Chat.String(), "@g.us") {
-			return
+			return true
 		}
 
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Receipt received with ID: %s from %s with type %s", mycli.userID, evt.MessageIDs[0], evt.SourceString(), evt.Type)
@@ -1870,7 +1892,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			messageKey := fmt.Sprintf("%s_%s_%s", mycli.userID, evt.MessageIDs[0], "Delivered")
 			if _, found := mycli.processedMessages.Get(messageKey); found {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Message duplicated ignored: %s", mycli.userID, evt.MessageIDs[0])
-				return
+				return true
 			}
 
 			mycli.processedMessages.Set(messageKey, true, 30*time.Minute)
@@ -1881,7 +1903,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Message delivered to %s", mycli.userID, evt.SourceString())
 		} else {
-			return
+			return true
 		}
 	case *events.Presence:
 		doWebhook = true
@@ -1911,10 +1933,17 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Chat archived", mycli.userID)
 	case *events.HistorySync:
-		doWebhook = true
 		postMap["event"] = "HistorySync"
-
-		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] History sync event received %+v", mycli.userID, evt.Data.SyncType)
+		// Lander patch: o bloco de histórico vira JSON (e o CallWebhook o lê de volta inteiro) só
+		// para ser descartado quando ninguém assina HISTORY_SYNC. No pareamento chegam vários
+		// blocos grandes ao mesmo tempo, e esse vai-e-volta era o pico de memória que derrubava
+		// o servidor de 512 MB. Sem assinante, o evento nem é montado.
+		doWebhook = HistorySyncReachesSubscriber(mycli.config, mycli.Instance)
+		if doWebhook {
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] History sync event received %+v", mycli.userID, evt.Data.SyncType)
+		} else {
+			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] History sync %+v not forwarded (no HISTORY_SYNC subscriber): %d conversations", mycli.userID, evt.Data.SyncType, len(evt.Data.GetConversations()))
+		}
 	case *events.AppState:
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] App state event received %+v", mycli.userID, evt)
 	case *events.LoggedOut:
@@ -1938,14 +1967,14 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			jsonBytes, err := json.Marshal(postMap["data"])
 			if err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to marshal postMap['data']: %v", mycli.userID, err)
-				return
+				return true
 			}
 
 			var dataMap map[string]interface{}
 			err = json.Unmarshal(jsonBytes, &dataMap)
 			if err != nil {
 				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to unmarshal postMap['data'] to map[string]interface{}: %v", mycli.userID, err)
-				return
+				return true
 			}
 
 			postMap["data"] = dataMap
@@ -2014,7 +2043,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sent reject call message to %s", mycli.userID, evt.CallCreator.String())
 				}
 			}
-			return
+			return true
 		}
 
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Got call offer %+v", mycli.userID, evt)
@@ -2193,7 +2222,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 	default:
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Unhandled event %s: %+v", mycli.userID, fmt.Sprintf("%T", evt), evt)
-		return
+		return true
 	}
 
 	if doWebhook {
@@ -2204,7 +2233,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		values, err := json.Marshal(postMap)
 		if err != nil {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] Failed to marshal JSON for queue", mycli.userID)
-			return
+			return true
 		}
 
 		var queueName string
@@ -2221,7 +2250,20 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		dataSize := len(values)
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] ===== DISPATCHING WEBHOOK ===== Event: %s, Queue: %s, DataSize: %d bytes", mycli.userID, eventType, queueName, dataSize)
 
-		go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+		if mycli.config != nil && mycli.config.WebhookOutboxEnabled {
+			// Lander patch (tarefa 03, etapa 4): grava na fila de saída ANTES de devolver.
+			// Se não gravou, devolve false: com WHATSAPP_SYNCHRONOUS_ACK o whatsmeow não confirma
+			// ao WhatsApp, que entrega de novo.
+			if err := mycli.service.CallWebhookSync(mycli.Instance, queueName, values); err != nil {
+				mycli.loggerWrapper.GetLogger(mycli.userID).LogError("[%s] event %s NOT stored in the outbox: %v", mycli.userID, eventType, err)
+				if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
+					go mycli.service.SendToGlobalQueues(postMap["event"].(string), values, mycli.userID)
+				}
+				return false
+			}
+		} else {
+			go mycli.service.CallWebhook(mycli.Instance, queueName, values)
+		}
 
 		if mycli.config.AmqpGlobalEnabled || mycli.config.NatsGlobalEnabled {
 			mycli.loggerWrapper.GetLogger(mycli.userID).LogInfo("[%s] Sending to global queues - Event: %s, AMQP: %v, NATS: %v", mycli.userID, eventType, mycli.config.AmqpGlobalEnabled, mycli.config.NatsGlobalEnabled)
@@ -2230,17 +2272,24 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	} else {
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] ===== WEBHOOK SKIPPED ===== doWebhook=false", mycli.userID)
 	}
+	return true
 }
 
 func (w *whatsmeowService) CallWebhook(instance *instance_model.Instance, queueName string, jsonData []byte) {
+	_ = w.CallWebhookSync(instance, queueName, jsonData)
+}
+
+// CallWebhookSync roteia o evento pelas assinaturas, como sempre, e devolve o erro do webhook
+// (com a fila de saída ligada: o erro de gravação). Lander patch (tarefa 03, etapa 4).
+func (w *whatsmeowService) CallWebhookSync(instance *instance_model.Instance, queueName string, jsonData []byte) (err error) {
 	var data map[string]interface{}
 	if err := json.Unmarshal(jsonData, &data); err != nil {
-		return
+		return nil
 	}
 
 	eventType, ok := data["event"].(string)
 	if !ok {
-		return
+		return nil
 	}
 
 	// Mesma leitura que MediaSkipReason usa para decidir se baixa a mídia (media_guard.go).
@@ -2251,7 +2300,7 @@ func (w *whatsmeowService) CallWebhook(instance *instance_model.Instance, queueN
 
 	if contains(subscriptions, "ALL") {
 		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-		w.sendToQueueOrWebhook(instance, queueName, jsonData)
+		err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		return
 	}
 
@@ -2261,7 +2310,7 @@ func (w *whatsmeowService) CallWebhook(instance *instance_model.Instance, queueN
 	case "Message":
 		if contains(subscriptions, "MESSAGE") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		} else {
 			// Forward to GROUP/NEWSLETTER subscribers even without MESSAGE subscription
 			if dataMap, ok := data["data"].(map[string]interface{}); ok {
@@ -2269,10 +2318,10 @@ func (w *whatsmeowService) CallWebhook(instance *instance_model.Instance, queueN
 					if chat, ok := infoMap["Chat"].(string); ok {
 						if strings.HasSuffix(chat, "@g.us") && contains(subscriptions, "GROUP") {
 							w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s (Group)", instance.Id, eventType)
-							w.sendToQueueOrWebhook(instance, queueName, jsonData)
+							err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 						} else if strings.HasSuffix(chat, "@newsletter") && contains(subscriptions, "NEWSLETTER") {
 							w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s (Newsletter)", instance.Id, eventType)
-							w.sendToQueueOrWebhook(instance, queueName, jsonData)
+							err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 						}
 					}
 				}
@@ -2281,17 +2330,17 @@ func (w *whatsmeowService) CallWebhook(instance *instance_model.Instance, queueN
 	case "SendMessage":
 		if contains(subscriptions, "SEND_MESSAGE") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		} else {
 			if dataMap, ok := data["data"].(map[string]interface{}); ok {
 				if infoMap, ok := dataMap["Info"].(map[string]interface{}); ok {
 					if chat, ok := infoMap["Chat"].(string); ok {
 						if strings.HasSuffix(chat, "@g.us") && contains(subscriptions, "GROUP") {
 							w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s (Group)", instance.Id, eventType)
-							w.sendToQueueOrWebhook(instance, queueName, jsonData)
+							err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 						} else if strings.HasSuffix(chat, "@newsletter") && contains(subscriptions, "NEWSLETTER") {
 							w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s (Newsletter)", instance.Id, eventType)
-							w.sendToQueueOrWebhook(instance, queueName, jsonData)
+							err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 						}
 					}
 				}
@@ -2300,16 +2349,16 @@ func (w *whatsmeowService) CallWebhook(instance *instance_model.Instance, queueN
 	case "Receipt":
 		if contains(subscriptions, "READ_RECEIPT") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		} else {
 			if dataMap, ok := data["data"].(map[string]interface{}); ok {
 				if chat, ok := dataMap["Chat"].(string); ok {
 					if strings.HasSuffix(chat, "@g.us") && contains(subscriptions, "GROUP") {
 						w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s (Group)", instance.Id, eventType)
-						w.sendToQueueOrWebhook(instance, queueName, jsonData)
+						err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 					} else if strings.HasSuffix(chat, "@newsletter") && contains(subscriptions, "NEWSLETTER") {
 						w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s (Newsletter)", instance.Id, eventType)
-						w.sendToQueueOrWebhook(instance, queueName, jsonData)
+						err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 					}
 				}
 			}
@@ -2317,72 +2366,73 @@ func (w *whatsmeowService) CallWebhook(instance *instance_model.Instance, queueN
 	case "Presence":
 		if contains(subscriptions, "PRESENCE") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "HistorySync":
 		if contains(subscriptions, "HISTORY_SYNC") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "ChatPresence", "Archive":
 		if contains(subscriptions, "CHAT_PRESENCE") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "CallOffer", "CallAccept", "CallTerminate", "CallOfferNotice", "CallRelayLatency":
 		if contains(subscriptions, "CALL") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "Connected", "PairSuccess", "TemporaryBan", "LoggedOut", "ConnectFailure", "Disconnected":
 		if contains(subscriptions, "CONNECTION") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "LabelEdit", "LabelAssociationChat", "LabelAssociationMessage":
 		if contains(subscriptions, "LABEL") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "Contact", "PushName":
 		if contains(subscriptions, "CONTACT") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "Picture":
 		if contains(subscriptions, "PICTURE") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "UserAbout":
 		if contains(subscriptions, "USER_ABOUT") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "GroupInfo", "JoinedGroup":
 		if contains(subscriptions, "GROUP") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "NewsletterJoin", "NewsletterLeave":
 		if contains(subscriptions, "NEWSLETTER") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "QRCode", "QRTimeout", "QRSuccess":
 		if contains(subscriptions, "QRCODE") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 	case "ButtonClick":
 		if contains(subscriptions, "BUTTON_CLICK") || contains(subscriptions, "MESSAGE") {
 			w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Event received of type %s", instance.Id, eventType)
-			w.sendToQueueOrWebhook(instance, queueName, jsonData)
+			err = w.sendToQueueOrWebhook(instance, queueName, jsonData)
 		}
 
 	default:
 		return
 	}
+	return err
 }
 
 func contains(subscriptions []string, event string) bool {
@@ -2394,12 +2444,14 @@ func contains(subscriptions []string, event string) bool {
 	return false
 }
 
-func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instance, queueName string, jsonData []byte) {
+// sendToQueueOrWebhook devolve o erro do webhook (Lander patch, tarefa 03, etapa 4); o de
+// RabbitMQ, NATS e WebSocket continua só no log, como sempre.
+func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instance, queueName string, jsonData []byte) error {
 	if instance.RabbitmqEnable == "enabled" || instance.RabbitmqEnable == "true" {
 		err := w.rabbitmqProducer.Produce(queueName, jsonData, instance.RabbitmqEnable, instance.Id)
 		if err != nil {
 			w.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Failed to send message to rabbitmq: %s", instance.Id, err)
-			return
+			return nil
 		}
 		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent to rabbitmq successfully", instance.Id)
 	}
@@ -2408,7 +2460,7 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 		err := w.natsProducer.Produce(queueName, jsonData, instance.NatsEnable, instance.Id)
 		if err != nil {
 			w.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Failed to send message to nats: %s", instance.Id, err)
-			return
+			return nil
 		}
 		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent to nats successfully", instance.Id)
 	}
@@ -2417,7 +2469,7 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 		err := w.websocketProducer.Produce(queueName, jsonData, instance.Id, instance.Token)
 		if err != nil {
 			w.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Failed to send message to websocket: %s", instance.Id, err)
-			return
+			return nil
 		}
 		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent to websocket successfully", instance.Id)
 	}
@@ -2426,10 +2478,11 @@ func (w *whatsmeowService) sendToQueueOrWebhook(instance *instance_model.Instanc
 		err := w.webhookProducer.Produce(queueName, jsonData, instance.Webhook, instance.Id)
 		if err != nil {
 			w.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Failed to send message to webhook: %s", instance.Id, err)
-			return
+			return err
 		}
 		w.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Message sent to webhook successfully", instance.Id)
 	}
+	return nil
 }
 
 func (w whatsmeowService) StartInstance(instanceId string) error {
@@ -2882,6 +2935,7 @@ func (w whatsmeowService) ClearInstanceCache(instanceId string, token string) er
 	// Limpar clientPointer se existir
 	if cached, exists := w.clientPointer[instanceId]; exists {
 		delete(w.clientPointer, instanceId)
+		forgetMediaClient(instanceId)
 		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Client pointer cleared", instanceId)
 		// Lander patch: close its database pool too (it leaked here as well).
 		if err := lifecycle.Default.CloseFor(instanceId, cached); err != nil {

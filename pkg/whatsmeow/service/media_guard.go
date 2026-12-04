@@ -91,3 +91,17 @@ func MediaSkipReason(cfg *config.Config, instance *instance_model.Instance, even
 func MediaTooLarge(cfg *config.Config, size int) bool {
 	return cfg != nil && cfg.WebhookFilesMaxBytes > 0 && int64(size) > cfg.WebhookFilesMaxBytes
 }
+
+// HistorySyncReachesSubscriber diz se um evento HistorySync chegaria a alguém: a instância assina
+// ALL ou HISTORY_SYNC (as mesmas regras de CallWebhook), ou há fila global (AMQP/NATS), que recebe
+// todo evento. Quando devolve false, o evento não é montado nem convertido em JSON (Lander patch).
+func HistorySyncReachesSubscriber(cfg *config.Config, instance *instance_model.Instance) bool {
+	if cfg != nil && (cfg.AmqpGlobalEnabled || cfg.NatsGlobalEnabled) {
+		return true
+	}
+	if instance == nil {
+		return true
+	}
+	subscriptions, _ := ParseSubscriptions(instance.Events)
+	return contains(subscriptions, event_types.ALL) || contains(subscriptions, event_types.HISTORY_SYNC)
+}

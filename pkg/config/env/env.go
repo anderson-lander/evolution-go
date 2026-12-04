@@ -54,3 +54,19 @@ const (
 	LOG_DIRECTORY   = "LOG_DIRECTORY"
 	LOG_COMPRESS    = "LOG_COMPRESS"
 )
+
+// Lander patches (bloco próprio para não realinhar a lista acima).
+const (
+	// Pede (ou não) o histórico completo ao celular no pareamento. Padrão: true.
+	WHATSAPP_REQUIRE_FULL_SYNC = "WHATSAPP_REQUIRE_FULL_SYNC"
+	// Dias que os metadados de DATABASE_SAVE_MESSAGES ficam no banco. Padrão 30; 0 não limpa.
+	DATABASE_SAVE_MESSAGES_RETENTION_DAYS = "DATABASE_SAVE_MESSAGES_RETENTION_DAYS"
+	// Fila de saída persistente do webhook (tarefa 03, etapa 4). Padrão: desligada.
+	WEBHOOK_OUTBOX_ENABLED = "WEBHOOK_OUTBOX_ENABLED"
+	// Confirmação ao WhatsApp só depois de gravar na fila. Padrão: desligada.
+	WHATSAPP_SYNCHRONOUS_ACK = "WHATSAPP_SYNCHRONOUS_ACK"
+	OUTBOX_MEDIA_CACHE_MB    = "OUTBOX_MEDIA_CACHE_MB"
+	OUTBOX_MEDIA_WAIT_MIN    = "OUTBOX_MEDIA_WAIT_MIN"
+	OUTBOX_MAX_PENDING_MB    = "OUTBOX_MAX_PENDING_MB"
+	OUTBOX_MAX_AGE_HOURS     = "OUTBOX_MAX_AGE_HOURS"
+)

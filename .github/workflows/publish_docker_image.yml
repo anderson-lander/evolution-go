@@ -2,7 +2,10 @@ name: Build and Publish Docker Image
 
 on:
   push:
-    branches: [main]
+    # main: como sempre. lander-*: branches exclusivas (04/12/2026), que publicam SÓ a tag fixa
+    # do commit; a `latest` e a `<versão>-lander` continuam saindo só da main (o evolution-vendedores
+    # usa a `latest`).
+    branches: [main, 'lander-*']
   workflow_dispatch:
 
 jobs:
@@ -24,8 +27,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/evolution-go
           tags: |
-            type=raw,value=${{ steps.version.outputs.version }}-lander
-            type=raw,value=latest
+            type=raw,value=${{ steps.version.outputs.version }}-lander,enable={{is_default_branch}}
+            type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=${{ steps.version.outputs.version }}-lander-
 
       - uses: docker/setup-buildx-action@v3

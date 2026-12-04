@@ -67,6 +67,7 @@ func (w whatsmeowService) discardClient(instanceId string, client *whatsmeow.Cli
 	if w.clientPointer[instanceId] == client {
 		delete(w.clientPointer, instanceId)
 	}
+	forgetMediaClientIf(instanceId, client)
 	if err := lifecycle.Default.CloseFor(instanceId, client); err != nil {
 		logger.LogWarn("[%s] Error closing the database pool of a discarded client: %v", instanceId, err)
 	}

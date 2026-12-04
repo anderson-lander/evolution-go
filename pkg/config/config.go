@@ -70,6 +70,22 @@ type Config struct {
 	LogMaxAge     int
 	LogDirectory  string
 	LogCompress   bool
+
+	// Lander patches (bloco próprio para não realinhar os campos acima).
+	// RequireFullSync do pareamento (WHATSAPP_REQUIRE_FULL_SYNC; padrão true, como sempre foi).
+	RequireFullSync bool
+	// Dias que os metadados de DATABASE_SAVE_MESSAGES ficam (0 = não limpa).
+	DatabaseSaveMessagesRetentionDays int
+	// Fila de saída persistente para o webhook (WEBHOOK_OUTBOX_ENABLED; padrão false).
+	WebhookOutboxEnabled bool
+	// Confirma ao WhatsApp só depois do tratador (WHATSAPP_SYNCHRONOUS_ACK; padrão false).
+	WhatsappSynchronousAck bool
+	// Limites da fila de saída (OUTBOX_MEDIA_CACHE_MB, OUTBOX_MEDIA_WAIT_MIN, OUTBOX_MAX_PENDING_MB,
+	// OUTBOX_MAX_AGE_HOURS).
+	OutboxMediaCacheMB int
+	OutboxMediaWaitMin int
+	OutboxMaxPendingMB int
+	OutboxMaxAgeHours  int
 }
 
 // DefaultWebhookFilesMaxMB é o teto padrão de mídia anexada ao webhook. O arquivo vai em base64
@@ -92,6 +108,54 @@ func ParseWebhookFilesMaxMB(raw string) int64 {
 		return 0
 	}
 	return mb * 1024 * 1024
+}
+
+// ParseRequireFullSync lê WHATSAPP_REQUIRE_FULL_SYNC. Vazio ou inválido mantém o comportamento de
+// sempre (true: o celular manda o histórico completo no pareamento); "false"/"0"/"no" desliga.
+// Lander patch: o histórico completo é o maior pico de memória do pareamento, e o CRM não o usa.
+func ParseRequireFullSync(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "false", "0", "no", "nao", "não":
+		return false
+	}
+	return true
+}
+
+// ParseBoolDefault lê true/false (1/0, yes/no); vazio ou inválido devolve o padrão.
+func ParseBoolDefault(raw string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes", "sim":
+		return true
+	case "false", "0", "no", "nao", "não":
+		return false
+	}
+	return def
+}
+
+// ParsePositiveInt lê um inteiro > 0; vazio, inválido ou <= 0 devolve o padrão.
+func ParsePositiveInt(raw string, def int) int {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v <= 0 {
+		return def
+	}
+	return v
+}
+
+// DefaultRetentionDays é o prazo padrão dos metadados de DATABASE_SAVE_MESSAGES.
+const DefaultRetentionDays = 30
+
+// ParseRetentionDays lê DATABASE_SAVE_MESSAGES_RETENTION_DAYS: vazio ou inválido usa o padrão,
+// "0" desliga a limpeza.
+func ParseRetentionDays(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return DefaultRetentionDays
+	}
+	d, err := strconv.Atoi(raw)
+	if err != nil || d < 0 {
+		return DefaultRetentionDays
+	}
+	return d
 }
 
 // EnsureDBExists connects to postgres (without the target database) and creates it if it doesn't exist.
@@ -265,6 +329,8 @@ func Load() *Config {
 	}
 
 	webhookFilesMaxBytes := ParseWebhookFilesMaxMB(os.Getenv(config_env.WEBHOOK_FILES_MAX_MB))
+	requireFullSync := ParseRequireFullSync(os.Getenv(config_env.WHATSAPP_REQUIRE_FULL_SYNC))
+	retentionDays := ParseRetentionDays(os.Getenv(config_env.DATABASE_SAVE_MESSAGES_RETENTION_DAYS))
 
 	connectOnStartup := os.Getenv(config_env.CONNECT_ON_STARTUP)
 	if connectOnStartup == "" {
@@ -412,6 +478,16 @@ func Load() *Config {
 		LogMaxAge:            logMaxAge,
 		LogDirectory:         logDirectory,
 		LogCompress:          logCompress,
+
+		// Lander patches.
+		RequireFullSync:                   requireFullSync,
+		DatabaseSaveMessagesRetentionDays: retentionDays,
+		WebhookOutboxEnabled:              ParseBoolDefault(os.Getenv(config_env.WEBHOOK_OUTBOX_ENABLED), false),
+		WhatsappSynchronousAck:            ParseBoolDefault(os.Getenv(config_env.WHATSAPP_SYNCHRONOUS_ACK), false),
+		OutboxMediaCacheMB:                ParsePositiveInt(os.Getenv(config_env.OUTBOX_MEDIA_CACHE_MB), 32),
+		OutboxMediaWaitMin:                ParsePositiveInt(os.Getenv(config_env.OUTBOX_MEDIA_WAIT_MIN), 30),
+		OutboxMaxPendingMB:                ParsePositiveInt(os.Getenv(config_env.OUTBOX_MAX_PENDING_MB), 128),
+		OutboxMaxAgeHours:                 ParsePositiveInt(os.Getenv(config_env.OUTBOX_MAX_AGE_HOURS), 72),
 	}
 
 	minioEnabled := os.Getenv(config_env.MINIO_ENABLED) == "true"

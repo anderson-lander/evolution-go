@@ -76,6 +76,10 @@ func (r *Routes) AssignRoutes(eng *gin.Engine) {
 	})
 
 	eng.GET("/server/ok", r.serverHandler.ServerOk)
+	// Lander patch (tarefa 03, etapa 3): só com a chave global.
+	eng.GET("/server/health", r.authMiddleware.AuthAdmin, r.serverHandler.Health)
+	eng.GET("/server/outbox", r.authMiddleware.AuthAdmin, r.serverHandler.Outbox)
+	eng.POST("/server/outbox/requeue", r.authMiddleware.AuthAdmin, r.serverHandler.OutboxRequeue)
 
 	routes := eng.Group("/instance")
 	{

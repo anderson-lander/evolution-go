@@ -31,6 +31,7 @@ import (
 	"github.com/evolution-foundation/evolution-go/pkg/core"
 	producer_interfaces "github.com/evolution-foundation/evolution-go/pkg/events/interfaces"
 	nats_producer "github.com/evolution-foundation/evolution-go/pkg/events/nats"
+	"github.com/evolution-foundation/evolution-go/pkg/events/outbox"
 	rabbitmq_producer "github.com/evolution-foundation/evolution-go/pkg/events/rabbitmq"
 	webhook_producer "github.com/evolution-foundation/evolution-go/pkg/events/webhook"
 	websocket_producer "github.com/evolution-foundation/evolution-go/pkg/events/websocket"
@@ -161,6 +162,21 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 
 	instanceRepository := instance_repository.NewInstanceRepository(db)
 	messageRepository := message_repository.NewMessageRepository(db)
+	// Lander patch (tarefa 03, etapa 4): a fila de saída persistente do webhook.
+	if config.WebhookOutboxEnabled {
+		startOutbox(db, config, instanceRepository, webhookProducer, loggerWrapper)
+	}
+
+	// Lander patch (tarefa 03, etapa 2): os metadados das mensagens não ficam para sempre.
+	if config.DatabaseSaveMessages {
+		message_repository.StartRetention(messageRepository, config.DatabaseSaveMessagesRetentionDays, time.Hour, nil, func(deleted int64, err error) {
+			if err != nil {
+				log.Printf("[retention] messages cleanup failed: %v", err)
+			} else if deleted > 0 {
+				log.Printf("[retention] messages cleanup: %d rows older than %d days removed", deleted, config.DatabaseSaveMessagesRetentionDays)
+			}
+		})
+	}
 	labelRepository := label_repository.NewLabelRepository(db)
 
 	whatsmeowService := whatsmeow_service.NewWhatsmeowService(
@@ -180,6 +196,10 @@ func setupRouter(db *gorm.DB, authDB *sql.DB, sqliteDB *sql.DB, config *config.C
 		natsProducer,
 		loggerWrapper,
 	)
+	// Lander patch (tarefa 03, etapa 4): a fila baixa a mídia de novo pelo cliente do número.
+	if ob := outbox.Current(); ob != nil {
+		ob.SetMediaFetcher(whatsmeowService.RefetchMedia)
+	}
 	instanceService := instance_service.NewInstanceService(
 		instanceRepository,
 		killChannel,

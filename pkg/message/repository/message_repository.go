@@ -1,6 +1,8 @@
 package message_repository
 
 import (
+	"time"
+
 	message_model "github.com/evolution-foundation/evolution-go/pkg/message/model"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -11,6 +13,8 @@ type MessageRepository interface {
 	GetMessageByID(messageID string) (*message_model.Message, error)
 	DeleteAllMessages() (int64, error)
 	GetLatestMessageID(source string) (string, string, error)
+	// Lander patch (tarefa 03, etapa 2): apaga o que tem hora anterior ao corte.
+	DeleteMessagesOlderThan(cutoff time.Time) (int64, error)
 }
 
 type messageRepository struct {
@@ -62,6 +66,15 @@ func (m *messageRepository) GetLatestMessageID(source string) (string, string, e
 	}
 
 	return message.MessageID, message.Timestamp, nil
+}
+
+// TimestampLayout é o formato em que o handler grava message.Timestamp. Como texto nesse formato
+// a ordem alfabética é a ordem do tempo, então "timestamp < corte" funciona sem converter.
+const TimestampLayout = "2006-01-02 15:04:05"
+
+func (m *messageRepository) DeleteMessagesOlderThan(cutoff time.Time) (int64, error) {
+	result := m.db.Exec("DELETE FROM messages WHERE timestamp < ?", cutoff.Format(TimestampLayout))
+	return result.RowsAffected, result.Error
 }
 
 func NewMessageRepository(db *gorm.DB) MessageRepository {
