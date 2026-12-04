@@ -387,15 +387,7 @@ func (o *Outbox) body(ctx context.Context, it *Item) ([]byte, error) {
 	if full := o.cacheGet(it.ID); full != nil {
 		return full, nil
 	}
-	giveUp := func(why string) ([]byte, error) {
-		it.MediaRefetch, it.MediaStripped = false, true
-		if err := o.db.Model(&Item{}).Where("id = ?", it.ID).
-			Updates(map[string]any{"media_refetch": false, "media_stripped": true}).Error; err != nil {
-			o.log("error", it.InstanceID, "[%s] outbox: could not flag %d without media: %v", it.InstanceID, it.ID, err)
-		}
-		o.log("warn", it.InstanceID, "[%s] outbox: event %d goes without media: %s", it.InstanceID, it.ID, why)
-		return it.Payload, nil
-	}
+	giveUp := func(why string) ([]byte, error) { return o.withoutMedia(it, why) }
 	var full []byte
 	err := errors.New("media fetcher not ready") // no boot, antes de os clientes subirem
 	if fp := o.fetch.Load(); fp != nil {
@@ -411,6 +403,41 @@ func (o *Outbox) body(ctx context.Context, it *Item) ([]byte, error) {
 		return giveUp("media still unavailable after wait: " + truncate(err.Error(), 100))
 	}
 	return nil, fmt.Errorf("media refetch: %w", err)
+}
+
+// withoutMedia: o evento vai sem o arquivo, de vez (marca no banco para não tentar de novo).
+func (o *Outbox) withoutMedia(it *Item, why string) ([]byte, error) {
+	it.MediaRefetch, it.MediaStripped = false, true
+	if err := o.db.Model(&Item{}).Where("id = ?", it.ID).
+		Updates(map[string]any{"media_refetch": false, "media_stripped": true}).Error; err != nil {
+		o.log("error", it.InstanceID, "[%s] outbox: could not flag %d without media: %v", it.InstanceID, it.ID, err)
+	}
+	o.log("warn", it.InstanceID, "[%s] outbox: event %d goes without media: %s", it.InstanceID, it.ID, why)
+	return it.Payload, nil
+}
+
+// safeBody é o body protegido contra pânico (Lander patch, 04/12/2026). O despachante roda numa
+// goroutine sem recover: um pânico ao baixar a mídia de novo (arquivo corrompido, defeito da
+// biblioteca) derrubaria a Evolution inteira, e no reinício a mesma linha seria tentada de novo,
+// derrubando-a em laço, com todos os números. Assim, o evento vai sem o arquivo e a fila segue.
+func (o *Outbox) safeBody(ctx context.Context, it *Item) (b []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			b, err = o.withoutMedia(it, truncate(fmt.Sprintf("media refetch panicked: %v", r), 120))
+		}
+	}()
+	return o.body(ctx, it)
+}
+
+// runOnceSafe: um pânico em qualquer outro ponto da rodada vira erro de rodada (o laço segue; a
+// linha reservada é solta quando a trava vence), nunca a queda do processo.
+func (o *Outbox) runOnceSafe(ctx context.Context) (n int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			n, err = 0, fmt.Errorf("dispatch round panicked: %v", r)
+		}
+	}()
+	return o.RunOnce(ctx)
 }
 
 func (o *Outbox) post(url string, it Item, body []byte) (int, error) {
@@ -460,7 +487,7 @@ func (o *Outbox) RunOnce(ctx context.Context) (delivered int, err error) {
 			continue
 		}
 		code := 0
-		payload, perr := o.body(ctx, &it)
+		payload, perr := o.safeBody(ctx, &it)
 		if perr == nil {
 			code, perr = o.post(url, it, payload)
 		}
@@ -533,7 +560,7 @@ func (o *Outbox) Run(ctx context.Context) {
 	lastPurge := time.Time{}
 	for {
 		for ctx.Err() == nil {
-			n, err := o.RunOnce(ctx)
+			n, err := o.runOnceSafe(ctx)
 			if err != nil {
 				o.log("error", "", "outbox: dispatch round failed: %v", err)
 				break
